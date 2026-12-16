@@ -122,7 +122,7 @@ export const en: Record<string, string> = {
   '逻辑文件夹没有磁盘内容': 'A logical folder has no disk content',
   '这是一个文件节点，直接下载即可': 'This is a file node — download it directly',
   '逻辑文件夹不能直接下载': 'A logical folder cannot be downloaded directly',
-  '缺少 sub 参数': 'Missing the "sub" parameter',
+  '该发布项不是目录，无法打包下载': 'That published item is not a directory, so it cannot be packed for download',
   '「{}」不是你发布的，无法取消发布': '“{}” was not published by you, so you cannot unpublish it',
   '部分发布项已不存在，请刷新后重试':
     'Some of the selected items no longer exist. Please refresh and try again.',

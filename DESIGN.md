@@ -278,6 +278,26 @@ ZIP_THROTTLE_SECONDS=60        # 同一分享两次打包的最小间隔，防�
 
 **不支持断点续传**：ZIP 是即时生成的，响应带 `Accept-Ranges: none`。大目录看下面的后台打包任务。
 
+**磁盘发布：压缩与下载拆成两步**。界面入口在表格、卡片与浏览弹窗里统一走目录打包弹窗：
+先预检（`GET /api/mounts/:id/archive/plan`），再由用户在弹窗里选定档位并开始压缩。
+压缩任务只存在于服务端内存（`server/src/services/mountArchive.ts`），不写 `ArchiveJob`：
+
+```
+POST   /api/mounts/:id/archive/jobs        → 202 + jobId（服务端后台压缩，复用 createArchiveStream）
+GET    /api/mounts/:id/archive/jobs/:jobId → 轮询进度（已处理文件数 / 字节数 / percent）
+GET    /api/mounts/:id/archive/jobs/:jobId/file → 压缩完成后的 ZIP（普通文件，支持 Range 续传）
+DELETE /api/mounts/:id/archive/jobs/:jobId → 取消压缩并清理临时文件
+```
+
+- 任务在 `ARCHIVE_ROOT/mounts` 下落临时 `.part` 文件，写完改名成 `<id>.zip` 再置为 `READY`；
+  进度通过 `createArchiveStream` 的 `onProgress` 回调实时更新，压缩阶段 `percent` 最多停在 99，压满后前端自动切入下载
+- 取消会触发 `AbortSignal`：打包生成器在读文件的块循环里检查中止并尽快退出，同时销毁写流清理 `.part`
+- 任务只允许创建者本人查询 / 下载 / 删除，仍受发布项可见性约束；过期按 `ARCHIVE_JOB_TTL_HOURS` 清理，
+  进程重启时 `ARCHIVE_ROOT/mounts` 下的残留文件会被启动清理直接清空
+- 同一用户对同一目标 + 同一档位复用已有任务（READY 的直接秒开，RUNNING 的共享进度）
+- 同一套 `createArchiveStream` 仍保留 `GET /api/mounts/:id/download?sub=&mode=` 的目录流式分支（兼容旧链接）；
+  指向文件时统一走 `streamFile` 原文件直传。限额判断与分享共用 `assertArchiveWithinLimits()`
+
 打包时的安全规则与浏览一致：跳过指向发布目录外的软链接、用 realpath 去重防止软链接成环、跳过系统目录。
 
 ### 后台打包任务（大目录）
@@ -431,7 +451,12 @@ npm run check:i18n
 | POST | `/api/mounts/batch-delete` | 批量移除（`ids`，≤200；任一项无权则整体 403，`removed` 含子项） |
 | GET | `/api/mounts/grantable-users` | `PROTECTED` 授权名单可选用户（全部用户的 id / username / role） |
 | GET | `/api/mounts/:id/browse?sub=` | 浏览真实磁盘目录（仅 DIR 节点） |
-| GET | `/api/mounts/:id/download?sub=` | 下载（DIR 需 `sub`；FILE 节点可省略） |
+| GET | `/api/mounts/:id/archive/plan?sub=&mode=` | 目录打包预检（文件数 / 大小 / 限额 / 是否较大） |
+| POST | `/api/mounts/:id/archive/jobs` | 创建目录压缩任务（内存任务，返回 202 + 进度字段） |
+| GET | `/api/mounts/:id/archive/jobs/:jobId` | 查询压缩进度（仅创建者；`percent` 压满后自动转下载） |
+| GET | `/api/mounts/:id/archive/jobs/:jobId/file` | 下载压缩结果（普通文件，支持 Range 续传） |
+| DELETE | `/api/mounts/:id/archive/jobs/:jobId` | 取消压缩 / 清理压缩结果 |
+| GET | `/api/mounts/:id/download?sub=` | 下载（FILE 节点走原文件直传；DIR 保留流式 ZIP 兼容分支） |
 | GET | `/api/mounts/fs/roots` | 选择器可选起点（仅限有权发布的用户） |
 | GET | `/api/mounts/fs/list?path=` | 列举服务端磁盘目录，逐次校验是否越界 |
 | POST | `/api/shares` | 创建分享（文件或目录） |

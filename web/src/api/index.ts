@@ -186,6 +186,28 @@ export interface ArchivePlanResult {
   limits: { maxFiles: number; maxTotalBytes: number; maxDepth: number }
 }
 
+/** 磁盘发布目录打包任务：先在服务端压缩，压满后再下载 */
+export interface MountArchiveJobInfo {
+  id: string
+  mountId: string
+  sub: string
+  mode: ArchiveMode
+  /** 服务端生成的压缩包文件名（含 .zip） */
+  zipName: string
+  status: 'QUEUED' | 'RUNNING' | 'READY' | 'FAILED' | 'CANCELED'
+  fileCount: number
+  dirCount: number
+  totalBytes: number
+  /** 压缩包实际大小；READY 之后才有值 */
+  zipBytes: number | null
+  processedFiles: number
+  /** 已处理的源文件字节数 */
+  processedBytes: number
+  percent: number
+  error: string | null
+  expiresAt: number
+}
+
 export interface UploadLimits {
   minChunkSize: number
   maxChunkSize: number
@@ -399,10 +421,39 @@ export const api = {
       http
         .get<FsListResult>('/mounts/fs/list', { params: path ? { path } : {} })
         .then((r) => r.data),
-    downloadUrl: (id: string, sub = '') =>
-      `/api/mounts/${id}/download?sub=${encodeURIComponent(sub)}&token=${encodeURIComponent(
-        localStorage.getItem(TOKEN_KEY) ?? '',
-      )}`,
+    /**
+     * 单文件直传 / 旧版目录流式打包的下载地址（`mode` 决定压缩档位）。
+     * 界面上的目录下载已改为走下方 jobs：先压缩看进度，压满后自动下载。
+     */
+    downloadUrl: (id: string, sub = '', mode?: ArchiveMode) => {
+      const q = new URLSearchParams({ sub, token: localStorage.getItem(TOKEN_KEY) ?? '' })
+      if (mode) q.set('mode', mode)
+      return `/api/mounts/${id}/download?${q.toString()}`
+    },
+    /** 目录下载预检：文件数、总大小、估算压缩包大小、是否超出限额 */
+    archivePlan: (id: string, sub = '', mode?: ArchiveMode) =>
+      http
+        .get<ArchivePlanResult>(`/mounts/${id}/archive/plan`, {
+          params: { sub, ...(mode ? { mode } : {}) },
+        })
+        .then((r) => r.data),
+    /** 压缩任务：先压缩，压满后自动切下载 */
+    jobs: {
+      create: (id: string, sub = '', mode?: ArchiveMode) =>
+        http
+          .post<MountArchiveJobInfo>(`/mounts/${id}/archive/jobs`, { sub, mode })
+          .then((r) => r.data),
+      status: (id: string, jobId: string) =>
+        http.get<MountArchiveJobInfo>(`/mounts/${id}/archive/jobs/${jobId}`).then((r) => r.data),
+      /** 压缩结果是普通文件，带 token 走 Range 下载（token 供浏览器直连时鉴权） */
+      fileUrl: (id: string, jobId: string) =>
+        `/api/mounts/${id}/archive/jobs/${jobId}/file?token=${encodeURIComponent(
+          localStorage.getItem(TOKEN_KEY) ?? '',
+        )}`,
+      /** 取消压缩或清理压缩结果 */
+      remove: (id: string, jobId: string) =>
+        http.delete(`/mounts/${id}/archive/jobs/${jobId}`).then((r) => r.data),
+    },
   },
 
   shares: {

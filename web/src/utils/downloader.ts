@@ -186,6 +186,15 @@ export function startDownload(
         emit()
         return
       }
+      // 浏览器要求「选择保存位置」必须紧跟在用户手势之后：如果下载是在压缩完成后
+      // 自动开始的，最初的点击早已过期，这里会抛 SecurityError。退回浏览器原生下载，
+      // 用户仍能在浏览器的下载栏里看到进度并随时取消。
+      if (e?.name === 'SecurityError' || e?.name === 'NotAllowedError') {
+        status = 'canceled'
+        emit()
+        opts.onFallback?.()
+        return
+      }
       status = 'error'
       errorMsg = e?.message ?? t('common.downloadFailed')
       emit()

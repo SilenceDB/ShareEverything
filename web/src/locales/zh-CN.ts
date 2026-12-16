@@ -50,6 +50,7 @@ export default {
     refresh: '刷新',
     cancel: '取消',
     confirm: '确定',
+    close: '关闭',
     create: '创建',
     delete: '删除',
     deleted: '已删除',
@@ -199,6 +200,19 @@ export default {
     batchUnpublish: '取消发布选中',
     confirmBatchUnpublish:
       '确定取消发布选中的 {n} 项？共有 {total} 个节点会从资源库移除（含文件夹里的子项），磁盘上的原文件不受任何影响。',
+    downloadTitle: '打包下载目录',
+    downloadTarget: '目录',
+    stepPack: '压缩',
+    stepDownload: '下载',
+    downloadHint:
+      '先在服务器上压缩成 ZIP，完成后自动开始下载：文档类文件压缩后再传，图片、视频与已压缩文件直接存入。',
+    downloadLargeHint:
+      '目录较大，压缩需要一些时间；压缩过程中可以随时取消，完成后会自动开始下载。',
+    packPhase: '正在压缩',
+    packBytes: '已处理 {done} / {total}',
+    packHint: '压缩在服务器上进行，完成后会自动进入下载；中途可以随时取消。',
+    downloadPhase: '压缩完成，正在下载 ZIP',
+    retryDownload: '重试下载',
   },
 
   /* ---------------- 我的分享 ---------------- */

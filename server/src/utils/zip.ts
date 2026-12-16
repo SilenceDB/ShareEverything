@@ -26,6 +26,18 @@ import { isEscapeLink } from './fs.js'
 
 export type ZipMode = 'store' | 'smart' | 'deflate'
 
+/** 从请求参数里取压缩档位，非法值退回默认档 */
+export function parseZipMode(raw: unknown): ZipMode {
+  const v = String(raw ?? '').toLowerCase()
+  return v === 'store' || v === 'deflate' ? v : v === 'smart' ? 'smart' : config.zipDefaultMode
+}
+
+/** 生成 ZIP 下载名：过滤 Windows 不允许的字符，统一补 .zip */
+export function zipFileName(name: string | null | undefined, fallback = 'archive'): string {
+  const base = (name ?? '').trim() || fallback
+  return `${base.replace(/[\\/:*?"<>|]/g, '_')}.zip`
+}
+
 const SKIP_NAMES = new Set([
   '$RECYCLE.BIN',
   'System Volume Information',
@@ -316,7 +328,9 @@ function zip64CentralExtra(usize: number, csize: number, offset: number): Buffer
 async function deflateFile(
   abs: string,
   level: number,
+  opts: { signal?: AbortSignal; onBytes?: (n: number) => void } = {},
 ): Promise<{ data: Buffer; crc: number; usize: number }> {
+  const { signal, onBytes } = opts
   const chunks: Buffer[] = []
   let crc = 0
   let usize = 0
@@ -329,7 +343,9 @@ async function deflateFile(
   const src = fs.createReadStream(abs)
   try {
     for await (const chunk of src) {
+      if (signal?.aborted) throw archiveAborted()
       const buf = chunk as Buffer
+      onBytes?.(buf.length)
       crc = crc32(buf, crc)
       usize += buf.length
       if (!def.write(buf)) {
@@ -346,12 +362,31 @@ async function deflateFile(
   return { data: Buffer.concat(chunks), crc: crc >>> 0, usize }
 }
 
+/** 后台任务被用户取消时抛出的哨兵错误，调用方据此静默收尾而不是报失败 */
+export class ArchiveAbortedError extends Error {
+  constructor() {
+    super('ARCHIVE_ABORTED')
+    this.name = 'ArchiveAbortedError'
+  }
+}
+
+function archiveAborted(): ArchiveAbortedError {
+  return new ArchiveAbortedError()
+}
+
 export interface ArchiveStreamOptions {
   /**
    * 每写完一个条目回调一次：done 是已完成的条目序号（从 1 开始），
    * bytesWritten 是到目前为止写出的总字节数。后台打包任务靠它上报进度。
    */
   onEntry?: (done: number, bytesWritten: number) => void
+  /**
+   * 细粒度进度：filesDone 是已完成的文件数（不含目录），
+   * bytesDone 是已处理的源文件字节数（按块回调）。打包任务用它画进度条。
+   */
+  onProgress?: (filesDone: number, bytesDone: number) => void
+  /** 取消信号：中止后生成器尽快停止并抛 ArchiveAbortedError */
+  signal?: AbortSignal
 }
 
 /**
@@ -364,12 +399,15 @@ export interface ArchiveStreamOptions {
  */
 export function createArchiveStream(plan: ArchivePlan, opts: ArchiveStreamOptions = {}): Readable {
   const zip64 = plan.zip64
+  const signal = opts.signal
 
   async function* generate(): AsyncGenerator<Buffer> {
     const central: Buffer[] = []
     let cdSize = 0
     let offset = 0
     let done = 0
+    let fileDone = 0
+    let sourceDone = 0
 
     const emit = (buf: Buffer): Buffer => {
       offset += buf.length
@@ -377,6 +415,7 @@ export function createArchiveStream(plan: ArchivePlan, opts: ArchiveStreamOption
     }
 
     for (const e of plan.entries) {
+      if (signal?.aborted) throw archiveAborted()
       const nameBuf = Buffer.from(e.name, 'utf8')
       const { time, date } = dosStamp(e.mtime)
       const localExtra = zip64 ? zip64LocalExtra() : Buffer.alloc(0)
@@ -408,12 +447,18 @@ export function createArchiveStream(plan: ArchivePlan, opts: ArchiveStreamOption
         // 目录条目没有数据，也没有描述符
       } else if (e.useDeflate) {
         try {
-          const out = await deflateFile(e.abs, 6)
+          const out = await deflateFile(e.abs, 6, {
+            signal,
+            onBytes: (n) => opts.onProgress?.(fileDone, sourceDone + n),
+          })
           crc = out.crc
           csize = out.data.length
           usize = out.usize
+          sourceDone += out.usize
           yield emit(out.data)
-        } catch {
+        } catch (err) {
+          // 用户取消要原样抛出去，不能当成「读失败」吞掉
+          if (signal?.aborted) throw err
           // 读失败（权限 / 文件被占用）就当作 0 字节条目，压缩包结构仍然完整
           crc = 0
           csize = 0
@@ -422,14 +467,23 @@ export function createArchiveStream(plan: ArchivePlan, opts: ArchiveStreamOption
       } else {
         try {
           const src = fs.createReadStream(e.abs)
+          let read = 0
           for await (const chunk of src) {
+            if (signal?.aborted) {
+              src.destroy()
+              throw archiveAborted()
+            }
             const buf = chunk as Buffer
             crc = crc32(buf, crc)
             usize += buf.length
             csize += buf.length
+            read += buf.length
+            opts.onProgress?.(fileDone, sourceDone + read)
             yield emit(buf)
           }
-        } catch {
+          sourceDone += read
+        } catch (err) {
+          if (signal?.aborted) throw err
           /* 读失败同上，跳过内容 */
         }
         crc = crc >>> 0
@@ -447,7 +501,9 @@ export function createArchiveStream(plan: ArchivePlan, opts: ArchiveStreamOption
           desc.writeUInt32LE(usize, 12)
         }
         yield emit(desc)
+        fileDone++
       }
+      opts.onProgress?.(fileDone, sourceDone)
 
       done++
       opts.onEntry?.(done, offset)

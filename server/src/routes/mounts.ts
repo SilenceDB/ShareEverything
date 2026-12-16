@@ -22,6 +22,21 @@ import {
 import { authGuard } from '../plugins/auth.js'
 import { streamFile } from '../utils/stream.js'
 import { parseIdList } from '../utils/batch.js'
+import {
+  createArchiveStream,
+  parseZipMode,
+  planDirectory,
+  zipFileName,
+  type ArchivePlan,
+  type ZipMode,
+} from '../utils/zip.js'
+import { acquireSlot, assertArchiveWithinLimits, getPlan } from '../services/archive.js'
+import {
+  cancelMountArchiveJob,
+  createMountArchiveJob,
+  getMountArchiveJob,
+  mountJobDto,
+} from '../services/mountArchive.js'
 
 const SKIP_NAMES = new Set(['$RECYCLE.BIN', 'System Volume Information', '.DS_Store'])
 const KINDS = new Set(['FOLDER', 'DIR', 'FILE'])
@@ -569,11 +584,132 @@ export async function mountRoutes(app: FastifyInstance) {
     return { mount: dto(mount, req.user), sub: normalizeRel(sub ?? ''), items }
   })
 
+  /** 打包清单的缓存键：加 `mount:` 前缀，与分享 id 的键隔开 */
+  function planKey(id: string, rel: string): string {
+    return `mount:${id}:${rel}`
+  }
+
+  /** 压缩包里的顶层名：相对路径末段；根目录用发布时起的名称 */
+  function archiveTopName(m: { name: string }, rel: string, abs: string): string {
+    return rel ? rel.split('/').pop() || path.basename(abs) : m.name || path.basename(abs)
+  }
+
+  /** 给磁盘发布里的目录做一次打包预检（带缓存，短时间内重复点开不反复遍历） */
+  function archivePlanOf(
+    mount: { id: string; name: string; absPath: string | null },
+    rel: string,
+    abs: string,
+    mode: ZipMode,
+  ): ArchivePlan {
+    const rootAbs = realRoot(mount.absPath!)
+    const top = archiveTopName(mount, rel, abs)
+    return getPlan(planKey(mount.id, rel), mode, () => planDirectory(rootAbs, abs, top, mode))
+  }
+
+  /**
+   * 目录下载预检：文件数 / 总大小 / 估算 ZIP 大小 / 是否超限。
+   * 页面据此决定能不能打包、要不要提醒「目录较大」。
+   */
+  app.get('/api/mounts/:id/archive/plan', { onRequest: [authGuard] }, async (req) => {
+    const { id } = req.params as { id: string }
+    const { sub, mode } = (req.query ?? {}) as { sub?: string; mode?: string }
+    const mount = await getMount(id)
+    await assertMountVisible(id, req.user)
+    if (mount.kind !== 'DIR' || !mount.absPath) throw new AppError('该发布项不是目录，无法打包下载')
+
+    const rel = normalizeRel(sub ?? '')
+    const abs = resolveInside(mount.absPath, rel)
+    if (!fs.statSync(abs).isDirectory()) throw new AppError('该路径不是目录')
+
+    const m = parseZipMode(mode)
+    const plan = archivePlanOf(mount, rel, abs, m)
+    return {
+      mode: m,
+      // 磁盘发布的压缩任务都在服务端后台执行，这里只用它决定提示文案的强弱
+      suggestAsync:
+        plan.totalBytes >= config.archiveAsyncThresholdBytes ||
+        plan.fileCount >= config.archiveAsyncThresholdFiles,
+      fileCount: plan.fileCount,
+      dirCount: plan.dirCount,
+      totalBytes: plan.totalBytes,
+      zipBytes: plan.zipBytes,
+      deflateCount: plan.deflateCount,
+      skipped: plan.skipped,
+      truncated: plan.truncated,
+      truncatedBy: plan.truncatedBy,
+      limits: {
+        maxFiles: config.zipMaxFiles,
+        maxTotalBytes: config.zipMaxTotalBytes,
+        maxDepth: config.zipMaxDepth,
+      },
+    }
+  })
+
+  /**
+   * 目录打包任务（压缩与下载拆成两步）。
+   * 界面先看压缩进度，压满后再自动开始下载；任务在内存中维护，取消即删。
+   */
+  app.post('/api/mounts/:id/archive/jobs', { onRequest: [authGuard] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = (req.body ?? {}) as { sub?: string; mode?: string }
+    const mount = await getMount(id)
+    await assertMountVisible(id, req.user)
+    if (mount.kind !== 'DIR' || !mount.absPath) throw new AppError('该发布项不是目录，无法打包下载')
+
+    const rel = normalizeRel(body.sub ?? '')
+    const abs = resolveInside(mount.absPath, rel)
+    if (!fs.statSync(abs).isDirectory()) throw new AppError('该路径不是目录')
+
+    const m = parseZipMode(body.mode)
+    const plan = archivePlanOf(mount, rel, abs, m)
+    // 超限（文件数 / 总大小 / 层级）直接 413，不开始一个注定跑不完的打包
+    assertArchiveWithinLimits(plan)
+
+    const top = archiveTopName(mount, rel, abs)
+    const job = createMountArchiveJob({
+      mountId: mount.id,
+      userId: req.user.id,
+      sub: rel,
+      mode: m,
+      zipName: zipFileName(top),
+      plan,
+    })
+    return reply.code(202).send(job)
+  })
+
+  /** 查询压缩进度（前端轮询） */
+  app.get('/api/mounts/:id/archive/jobs/:jobId', { onRequest: [authGuard] }, async (req) => {
+    const { id, jobId } = req.params as { id: string; jobId: string }
+    await assertMountVisible(id, req.user)
+    return mountJobDto(getMountArchiveJob(id, req.user.id, jobId))
+  })
+
+  /** 下载压缩结果：已经是磁盘上的普通文件，支持 Range 断点续传 */
+  app.get(
+    '/api/mounts/:id/archive/jobs/:jobId/file',
+    { onRequest: [authGuard], config: { rateLimit: false } },
+    async (req, reply) => {
+      const { id, jobId } = req.params as { id: string; jobId: string }
+      await assertMountVisible(id, req.user)
+      const job = getMountArchiveJob(id, req.user.id, jobId)
+      if (job.status !== 'READY' || !job.zipPath) throw new AppError('打包尚未完成', 409)
+      if (!fs.existsSync(job.zipPath)) throw new AppError('打包文件已过期，请重新打包', 410)
+      return streamFile(req, reply, job.zipPath, job.zipName)
+    },
+  )
+
+  /** 取消压缩 / 清理压缩结果（任务归属由 userId + mountId 双重校验，发布项被删时也能清理） */
+  app.delete('/api/mounts/:id/archive/jobs/:jobId', { onRequest: [authGuard] }, async (req) => {
+    const { id, jobId } = req.params as { id: string; jobId: string }
+    await cancelMountArchiveJob(id, req.user.id, jobId)
+    return { ok: true }
+  })
+
   /** 从磁盘发布下载（受可见性约束） */
   // 不按请求数限流，理由同 files.ts 的下载路由：可续传下载天然是大量 Range 请求。
   app.get('/api/mounts/:id/download', { onRequest: [authGuard], config: { rateLimit: false } }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const { sub } = (req.query ?? {}) as { sub?: string }
+    const { sub, mode } = (req.query ?? {}) as { sub?: string; mode?: string }
     const mount = await getMount(id)
     await assertMountVisible(id, req.user)
 
@@ -585,10 +721,46 @@ export async function mountRoutes(app: FastifyInstance) {
       return streamFile(req, reply, abs, path.basename(abs))
     }
 
-    if (!sub) throw new AppError('缺少 sub 参数')
-    // 读取的是软链接展开后的原始文件，但下载名仍用列表里显示的那一个
-    const rel = normalizeRel(sub)
+    // 目录节点：sub 为空表示目录本身。整目录自动打成 ZIP 流式下发，
+    // 单个文件时仍走原文件直传（不额外套一层压缩包）。
+    const rel = normalizeRel(sub ?? '')
     const abs = resolveInside(mount.absPath!, rel)
-    return streamFile(req, reply, abs, rel.split('/').pop() || path.basename(abs))
+    if (!fs.statSync(abs).isDirectory()) {
+      // 读取的是软链接展开后的原始文件，但下载名仍用列表里显示的那一个
+      return streamFile(req, reply, abs, rel.split('/').pop() || path.basename(abs))
+    }
+
+    const m = parseZipMode(mode)
+    const plan = archivePlanOf(mount, rel, abs, m)
+    // 超限（文件数 / 总大小 / 层级）直接 413，不开始一个注定跑不完的打包
+    assertArchiveWithinLimits(plan)
+
+    const top = archiveTopName(mount, rel, abs)
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/zip',
+      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(zipFileName(top))}`,
+      'X-Archive-Files': String(plan.fileCount),
+      // ZIP 是即时生成的，不支持 Range：明确关掉，免得客户端白试一次
+      'Accept-Ranges': 'none',
+    }
+    if (plan.zipBytes != null) headers['Content-Length'] = String(plan.zipBytes)
+    if (plan.skipped) headers['X-Archive-Skipped'] = String(plan.skipped)
+
+    const releaseSlot = await acquireSlot()
+    const stream = createArchiveStream(plan)
+    // 名额必须在「流读完」和「连接断开」两条路径上都归还，
+    // 否则 keep-alive 连接不会触发 close，名额就永久泄漏了。
+    let released = false
+    const releaseOnce = () => {
+      if (released) return
+      released = true
+      releaseSlot()
+    }
+    stream.on('end', releaseOnce)
+    stream.on('error', releaseOnce)
+    req.raw.on('close', releaseOnce)
+
+    reply.headers(headers)
+    return reply.send(stream)
   })
 }

@@ -25,6 +25,7 @@ import { useIsMobile } from '../composables/useIsMobile'
 import { humanSize } from '../utils/format'
 import ShareDialog from '../components/ShareDialog.vue'
 import DiskPicker from '../components/DiskPicker.vue'
+import MountArchiveDialog from '../components/MountArchiveDialog.vue'
 
 const { t } = useI18n()
 const store = useUserStore()
@@ -489,10 +490,28 @@ function goSub(next: string) {
   if (current.value) void browse(current.value, next)
 }
 
+/** 目录下载弹窗：先在服务端压缩（可看进度、可取消），压满后自动开始下载 */
+const archiveDlg = ref<{ visible: boolean; mountId: string; sub: string; name: string }>({
+  visible: false,
+  mountId: '',
+  sub: '',
+  name: '',
+})
+
+/**
+ * 下载：
+ * - 目录 → 打开「打包下载」弹窗：预检 → 压缩（进度可见、可取消）→ 自动下载
+ * - 文件 → 原文件直传，不套压缩包
+ */
 function download(row: MountItem | DiskEntry) {
   const id = 'id' in row ? row.id : current.value?.id
   if (!id) return
+  const isDir = 'kind' in row ? row.kind === 'DIR' : row.isDir
   const rel = 'sub' in row ? row.sub : ''
+  if (isDir) {
+    archiveDlg.value = { visible: true, mountId: id, sub: rel, name: row.name }
+    return
+  }
   window.location.href = api.mounts.downloadUrl(id, rel)
 }
 
@@ -935,7 +954,8 @@ onMounted(async () => {
           <el-button size="small" type="primary" @click="openShare(row)">
             {{ row.isDir ? t('mounts.shareDir') : t('common.share') }}
           </el-button>
-          <el-button v-if="!row.isDir" size="small" type="success" @click="download(row)">
+          <!-- 子目录同样可以打包下载（后端按 sub 定位目录后打成 ZIP） -->
+          <el-button size="small" type="success" @click="download(row)">
             {{ t('common.download') }}
           </el-button>
         </template>
@@ -962,7 +982,7 @@ onMounted(async () => {
             <el-button size="small" type="primary" @click="openShare(row)">
               {{ row.isDir ? t('mounts.shareDir') : t('common.share') }}
             </el-button>
-            <el-button v-if="!row.isDir" size="small" type="success" @click="download(row)">
+            <el-button size="small" type="success" @click="download(row)">
               {{ t('common.download') }}
             </el-button>
           </div>
@@ -1030,6 +1050,14 @@ onMounted(async () => {
     :target="shareTarget"
     :default-title="shareTitle"
     @created="browseVisible = false"
+  />
+
+  <!-- 目录打包下载：预检 + 压缩档位 + 进度 -->
+  <MountArchiveDialog
+    v-model="archiveDlg.visible"
+    :mount-id="archiveDlg.mountId"
+    :sub="archiveDlg.sub"
+    :name="archiveDlg.name"
   />
 </template>
 

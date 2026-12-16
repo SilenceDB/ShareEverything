@@ -49,6 +49,7 @@ export default {
     refresh: 'Refresh',
     cancel: 'Cancel',
     confirm: 'OK',
+    close: 'Close',
     create: 'Create',
     delete: 'Delete',
     deleted: 'Deleted',
@@ -200,6 +201,20 @@ export default {
     batchUnpublish: 'Unpublish selected',
     confirmBatchUnpublish:
       'Unpublish the {n} selected items? {total} nodes will be removed from the library (including nested items). The original files on disk are not affected.',
+    downloadTitle: 'Download folder as ZIP',
+    downloadTarget: 'Folder',
+    stepPack: 'Compress',
+    stepDownload: 'Download',
+    downloadHint:
+      'The folder is first compressed into a ZIP on the server, then the download starts automatically: documents are compressed, while images, videos and already-compressed files are stored as-is.',
+    downloadLargeHint:
+      'This folder is large, so compression may take a while. You can cancel at any time; the download starts automatically once compression finishes.',
+    packPhase: 'Compressing',
+    packBytes: '{done} / {total} processed',
+    packHint:
+      'Compression runs on the server. The download starts automatically when it finishes, and you can cancel at any time.',
+    downloadPhase: 'Compression finished — downloading ZIP',
+    retryDownload: 'Retry download',
   },
 
   /* ---------------- 我的分享 ---------------- */

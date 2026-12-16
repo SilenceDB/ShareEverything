@@ -12,7 +12,7 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { prisma } from '../db.js'
 import { config, userStorageDir } from '../config.js'
-import { AppError, normalizeRel, realRoot, resolveInside, safeJoin } from '../utils/fs.js'
+import { AppError, humanSize, normalizeRel, realRoot, resolveInside, safeJoin } from '../utils/fs.js'
 import { createArchiveStream, planDirectory, type ArchivePlan, type ZipMode } from '../utils/zip.js'
 
 /**
@@ -76,6 +76,34 @@ export function dropPlanCache(shareId: string): void {
   for (const key of planCache.keys()) {
     if (key.startsWith(`${shareId}:`)) planCache.delete(key)
   }
+}
+
+/**
+ * 预检清单超出限额时抛 413。
+ * 三种超限各写一整句、各配一个翻译键：拼插值会拼出翻译层认不出来的句子。
+ * 分享的流式打包与磁盘发布的目录下载共用这一处口径。
+ */
+export function assertArchiveWithinLimits(plan: ArchivePlan): void {
+  if (!plan.truncated) return
+  if (plan.truncatedBy === 'files') {
+    throw new AppError(
+      `目录太大，文件数超过上限 ${config.zipMaxFiles}，已取消打包`,
+      413,
+      { key: '目录太大，文件数超过上限 {}，已取消打包', params: [config.zipMaxFiles] },
+    )
+  }
+  if (plan.truncatedBy === 'bytes') {
+    const limit = humanSize(config.zipMaxTotalBytes)
+    throw new AppError(`目录太大，总大小超过上限 ${limit}，已取消打包`, 413, {
+      key: '目录太大，总大小超过上限 {}，已取消打包',
+      params: [limit],
+    })
+  }
+  throw new AppError(
+    `目录太大，目录层级超过上限 ${config.zipMaxDepth}，已取消打包`,
+    413,
+    { key: '目录太大，目录层级超过上限 {}，已取消打包', params: [config.zipMaxDepth] },
+  )
 }
 
 /* ---------------- 分享目标解析 ---------------- */

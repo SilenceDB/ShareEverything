@@ -25,6 +25,7 @@ import { mountRoutes } from './routes/mounts.js'
 import { shareRoutes } from './routes/shares.js'
 import { userRoutes } from './routes/users.js'
 import { startArchiveCleanup } from './services/archive.js'
+import { startMountArchiveCleanup } from './services/mountArchive.js'
 import { AppError, safeJoin } from './utils/fs.js'
 import { closeLogger, currentLogFile, initLogger } from './utils/logger.js'
 import { isLocalRequest } from './utils/request.js'
@@ -331,6 +332,7 @@ if (webDist) {
 
 // 打包任务留下的临时文件：启动时先扫一遍，之后定时清理
 startArchiveCleanup()
+startMountArchiveCleanup()
 
 /**
  * 健康检查。

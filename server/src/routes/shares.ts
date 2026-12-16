@@ -12,7 +12,7 @@ import crypto from 'node:crypto'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { prisma } from '../db.js'
 import { config } from '../config.js'
-import { AppError, humanSize, normalizeRel, resolveInside } from '../utils/fs.js'
+import { AppError, normalizeRel, resolveInside } from '../utils/fs.js'
 import { assertMountVisible } from '../utils/mountAccess.js'
 import { FailureThrottle, safeEqual } from '../utils/guard.js'
 import {
@@ -24,9 +24,10 @@ import {
 } from '../utils/accessCode.js'
 import { authGuard } from '../plugins/auth.js'
 import { streamFile } from '../utils/stream.js'
-import { createArchiveStream, planDirectory, type ZipMode } from '../utils/zip.js'
+import { createArchiveStream, parseZipMode, planDirectory, zipFileName } from '../utils/zip.js'
 import {
   acquireSlot,
+  assertArchiveWithinLimits,
   createArchiveJob,
   getPlan,
   jobDto,
@@ -121,16 +122,6 @@ function dto(
 }
 
 /* 分享目标解析、预检缓存、并发名额与后台任务都在 services/archive.ts */
-
-/** 从环境变量或请求参数里取压缩档位，非法值退回默认档 */
-function parseMode(raw: unknown): ZipMode {
-  const v = String(raw ?? '').toLowerCase()
-  return v === 'store' || v === 'deflate' ? v : v === 'smart' ? 'smart' : config.zipDefaultMode
-}
-
-function zipNameOf(title: string | null, fallback: string): string {
-  return `${(title || fallback || 'archive').replace(/[\\/:*?"<>|]/g, '_')}.zip`
-}
 
 /** 同步打包的节流：同一个分享两次打包之间的最小间隔 */
 const lastArchiveAt = new Map<string, number>()
@@ -282,7 +273,7 @@ export async function shareRoutes(app: FastifyInstance) {
     if (!share.isDir) throw new AppError('该分享不是目录，请直接下载', 400)
     if (!fs.existsSync(target.abs)) throw new AppError('源目录已不存在', 404)
 
-    const m = parseMode(mode)
+    const m = parseZipMode(mode)
     const plan = getPlan(share.id, m, () => planDirectory(target.rootAbs, target.abs, target.filename, m))
     return {
       mode: m,
@@ -325,34 +316,12 @@ export async function shareRoutes(app: FastifyInstance) {
     }
     lastArchiveAt.set(share.id, now)
 
-    const m = parseMode(mode)
+    const m = parseZipMode(mode)
     const plan = getPlan(share.id, m, () => planDirectory(target.rootAbs, target.abs, target.filename, m))
-    if (plan.truncated) {
-      // 三种「超限」各写一条完整文案，而不是把原因拼进去：
-      // 拼出来的句子翻译层认不出来（模板里混着已经插值过的中文），只能整句给一个键
-      if (plan.truncatedBy === 'files') {
-        throw new AppError(
-          `目录太大，文件数超过上限 ${config.zipMaxFiles}，已取消打包`,
-          413,
-          { key: '目录太大，文件数超过上限 {}，已取消打包', params: [config.zipMaxFiles] },
-        )
-      }
-      if (plan.truncatedBy === 'bytes') {
-        const limit = humanSize(config.zipMaxTotalBytes)
-        throw new AppError(`目录太大，总大小超过上限 ${limit}，已取消打包`, 413, {
-          key: '目录太大，总大小超过上限 {}，已取消打包',
-          params: [limit],
-        })
-      }
-      throw new AppError(
-        `目录太大，目录层级超过上限 ${config.zipMaxDepth}，已取消打包`,
-        413,
-        { key: '目录太大，目录层级超过上限 {}，已取消打包', params: [config.zipMaxDepth] },
-      )
-    }
+    assertArchiveWithinLimits(plan)
 
     const releaseSlot = await acquireSlot()
-    const zipName = zipNameOf(share.title, target.filename)
+    const zipName = zipFileName(share.title, target.filename)
     const headers: Record<string, string> = {
       'Content-Type': 'application/zip',
       'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(zipName)}`,
@@ -393,7 +362,7 @@ export async function shareRoutes(app: FastifyInstance) {
     const target = await resolveShareTarget(share)
     if (!fs.existsSync(target.abs)) throw new AppError('源目录已不存在', 404)
 
-    const m = parseMode(mode)
+    const m = parseZipMode(mode)
     const plan = getPlan(share.id, m, () => planDirectory(target.rootAbs, target.abs, target.filename, m))
     if (plan.truncated) {
       throw new AppError(
@@ -439,7 +408,7 @@ export async function shareRoutes(app: FastifyInstance) {
     }
 
     const target = await resolveShareTarget(share)
-    return streamFile(req, reply, job.zipPath, zipNameOf(share.title, target.filename))
+    return streamFile(req, reply, job.zipPath, zipFileName(share.title, target.filename))
   })
 
   /** 取消或删除一个打包任务（同时删掉临时文件） */
